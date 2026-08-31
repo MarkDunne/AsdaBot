@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "asdabot"
-version = "1.0.2"
+version = "1.0.3"
 description = "ASDA grocery shopping from the terminal — search, basket, slots; payment stays in your browser"
 readme = "README.md"
 license = "MIT"
@@ -71,3 +71,4 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "asdabot/cli.py" = ["T201", "PLC0415", "B008"]  # lazy imports, typer uses defaults
+"asdabot/auth.py" = ["PLC0415"]  # lazy import of browser to avoid a cycle
