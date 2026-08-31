@@ -10,11 +10,13 @@ import json
 
 import pytest
 
+from asdabot.auth import AuthError, describe_http_failure, tokens_from_access_jwt
 from asdabot.browser import _extract_profile, _is_logged_in
 
 
-def make_jwt(isb: str) -> str:
-    payload = base64.urlsafe_b64encode(json.dumps({"isb": isb}).encode()).decode().rstrip("=")
+def make_jwt(isb: str, **extra) -> str:
+    body = {"isb": isb, **extra}
+    payload = base64.urlsafe_b64encode(json.dumps(body).encode()).decode().rstrip("=")
     return f"header.{payload}.signature"
 
 
@@ -73,3 +75,32 @@ def test_extract_profile_maps_the_default_address():
 def test_extract_profile_refuses_an_account_without_an_address():
     with pytest.raises(LookupError):
         _extract_profile({"profile": {}, "addresses": []})
+
+
+def test_tokens_from_registered_jwt_without_httpx():
+    token = make_jwt(
+        "uido:azure_adb2c-signin-bjgs_prd::upn:1234::uidn:Mark::rcid:cust-99",
+        sub="cc-slas::ecom::usid:shopper-1",
+        exp=1_900_000_000,
+    )
+    stored = tokens_from_access_jwt(token, "refresh-xyz", adb2c_token="adb2c-1")
+    assert stored["slas_auth"] == f"Bearer {token}"
+    assert stored["slas_refresh"] == "refresh-xyz"
+    assert stored["customer_id"] == "cust-99"
+    assert stored["usid"] == "shopper-1"
+    assert stored["adb2c_auth"] == "adb2c-1"
+    assert stored["expires_at"] == 1_900_000_000
+
+
+def test_tokens_from_guest_jwt_rejected():
+    token = make_jwt("uido:slas::upn:Guest::uidn:Guest User::gcid:abc::chid:ASD")
+    with pytest.raises(AuthError, match="Guest"):
+        tokens_from_access_jwt(token, "refresh-xyz")
+
+
+def test_describe_http_failure_flags_cloudflare_html():
+    msg = describe_http_failure(403, "<html>Attention Required! cloudflare</html>")
+    assert "HTTP 403" in msg
+    assert "Cloudflare" in msg
+    assert "auth login" in msg
+    assert "<html>" not in msg

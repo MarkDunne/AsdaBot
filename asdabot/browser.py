@@ -3,10 +3,15 @@
 The user logs in through their own Chromium-based browser (dedicated
 profile) launched with no automation flags — Cloudflare Turnstile rejects
 logins while a CDP debugging port is open. Afterwards an invisible headless
-instance reads the session cookies straight off the profile's disk; only
-the SLAS refresh token matters, since the token refresh flow mints all
-other credentials from it.
+instance reads the session cookies straight off the profile's disk.
+
+The access JWT is already in SLAS.AUTH_TOKEN after login. We persist that
+together with the refresh token instead of exchanging the refresh token
+over a bare HTTP client (www.asda.com is Cloudflare-fronted and returns 403).
+Later refreshes reuse this same Chrome profile so the request stays in-browser.
 """
+
+from __future__ import annotations
 
 import base64
 import contextlib
@@ -22,7 +27,13 @@ from pathlib import Path
 import httpx
 from websockets.sync.client import connect
 
-from asdabot.auth import refresh_tokens
+from asdabot.auth import (
+    SLAS_CLIENT_ID,
+    TOKEN_REFRESH_URL,
+    AuthError,
+    describe_http_failure,
+    tokens_from_access_jwt,
+)
 from asdabot.config import (
     ASDA_BASE,
     CHROME_PROFILE_DIR,
@@ -34,7 +45,7 @@ from asdabot.config import (
     save_account,
 )
 
-SESSION_COOKIE_NAMES = ("SLAS.AUTH_TOKEN", "SLAS.REFRESH_TOKEN")
+SESSION_COOKIE_NAMES = ("SLAS.AUTH_TOKEN", "SLAS.REFRESH_TOKEN", "ADB2C.AUTH_TOKEN")
 
 MAC_BROWSERS = [
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -89,9 +100,12 @@ class CDP:
         self.ws = connect(ws_url, max_size=16 * 1024 * 1024)
         self.msg_id = 0
 
-    def call(self, method: str, params: dict | None = None) -> dict:
+    def call(self, method: str, params: dict | None = None, session_id: str | None = None) -> dict:
         self.msg_id += 1
-        self.ws.send(json.dumps({"id": self.msg_id, "method": method, "params": params or {}}))
+        payload: dict = {"id": self.msg_id, "method": method, "params": params or {}}
+        if session_id:
+            payload["sessionId"] = session_id
+        self.ws.send(json.dumps(payload))
         while True:
             msg = json.loads(self.ws.recv(timeout=30))
             if msg.get("id") == self.msg_id:
@@ -138,8 +152,8 @@ def _shutdown(proc: subprocess.Popen):
     time.sleep(1)
 
 
-def _session_cookies() -> dict[str, str]:
-    """Read the ASDA session cookies off the login profile via an invisible browser."""
+def _connect_headless() -> tuple[subprocess.Popen, CDP]:
+    """Start headless Chrome on the login profile and attach over CDP."""
     port_file = CHROME_PROFILE_DIR / "DevToolsActivePort"
     port_file.unlink(missing_ok=True)
 
@@ -153,7 +167,12 @@ def _session_cookies() -> dict[str, str]:
         raise RuntimeError("Browser did not expose a DevTools port.")
 
     port, ws_path = port_file.read_text().splitlines()[:2]
-    browser = CDP(f"ws://127.0.0.1:{port}{ws_path}")
+    return proc, CDP(f"ws://127.0.0.1:{port}{ws_path}")
+
+
+def _session_cookies() -> dict[str, str]:
+    """Read the ASDA session cookies off the login profile via an invisible browser."""
+    proc, browser = _connect_headless()
     try:
         raw = browser.call("Storage.getCookies").get("cookies", [])
         browser.call("Browser.close")
@@ -167,6 +186,61 @@ def _session_cookies() -> dict[str, str]:
         for c in raw
         if c.get("domain", "").endswith("asda.com") and c["name"] in SESSION_COOKIE_NAMES
     }
+
+
+def refresh_tokens_in_browser(refresh_token: str) -> dict:
+    """POST the SLAS refresh from the dedicated Chrome profile (same cookies as login)."""
+    proc, browser = _connect_headless()
+    try:
+        created = browser.call("Target.createTarget", {"url": ASDA_BASE})
+        attached = browser.call(
+            "Target.attachToTarget",
+            {"targetId": created["targetId"], "flatten": True},
+        )
+        session = attached["sessionId"]
+        browser.call("Page.enable", session_id=session)
+        browser.call("Runtime.enable", session_id=session)
+        time.sleep(2)
+        script = (
+            "(async () => {"
+            f" const p = {json.dumps({'url': TOKEN_REFRESH_URL, 'refresh_token': refresh_token, 'client_id': SLAS_CLIENT_ID})};"
+            " const resp = await fetch(p.url, {"
+            "  method: 'POST',"
+            "  headers: {"
+            "    'content-type': 'application/x-www-form-urlencoded',"
+            "    origin: 'https://www.asda.com',"
+            "    referer: 'https://www.asda.com/',"
+            "  },"
+            "  credentials: 'include',"
+            "  body: new URLSearchParams({"
+            "    grant_type: 'refresh_token',"
+            "    refresh_token: p.refresh_token,"
+            "    client_id: p.client_id,"
+            "  }).toString(),"
+            " });"
+            " return { status: resp.status, text: await resp.text() };"
+            "})()"
+        )
+        result = browser.call(
+            "Runtime.evaluate",
+            {"expression": script, "awaitPromise": True, "returnByValue": True},
+            session_id=session,
+        )
+        value = (result.get("result") or {}).get("value") or {}
+        status = int(value.get("status") or 0)
+        body = str(value.get("text") or "")
+        if status >= 400 or status == 0:
+            raise AuthError(describe_http_failure(status or 0, body))
+        try:
+            return json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise AuthError(describe_http_failure(status, body)) from exc
+    finally:
+        with contextlib.suppress(Exception):
+            browser.call("Browser.close")
+        browser.close()
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=10)
 
 
 def _is_logged_in(cookies: dict[str, str]) -> bool:
@@ -241,15 +315,22 @@ def browser_login() -> dict:
         )
 
     account = load_account() or {}
-    account["tokens"] = {"slas_refresh": cookies["SLAS.REFRESH_TOKEN"]}
+    account["tokens"] = tokens_from_access_jwt(
+        cookies["SLAS.AUTH_TOKEN"],
+        cookies["SLAS.REFRESH_TOKEN"],
+        adb2c_token=cookies.get("ADB2C.AUTH_TOKEN", ""),
+    )
     save_account(account)
-    account = refresh_tokens()  # mints all other tokens and proves the session works
 
-    try:
-        profile = _fetch_profile(account["tokens"]["adb2c_auth"])
-        account["store_id"], account["address"] = _extract_profile(profile)
-        save_account(account)
-    except Exception as e:
-        print(f"Warning: couldn't fetch your delivery address ({e}). Keeping existing details.")
+    adb2c = account["tokens"].get("adb2c_auth")
+    if adb2c:
+        try:
+            profile = _fetch_profile(adb2c)
+            account["store_id"], account["address"] = _extract_profile(profile)
+            save_account(account)
+        except Exception as e:
+            print(f"Warning: couldn't fetch your delivery address ({e}). Keeping existing details.")
+    else:
+        print("Warning: no ADB2C token in the session; delivery address may be missing.")
 
     return account
