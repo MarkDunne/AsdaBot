@@ -17,7 +17,12 @@ from asdabot.auth import (
     get_api_user_agent,
     tokens_from_access_jwt,
 )
-from asdabot.browser import _extract_profile, _is_logged_in, _normalise_user_agent
+from asdabot.browser import (
+    _extract_profile,
+    _is_logged_in,
+    _normalise_user_agent,
+    refresh_tokens_in_browser,
+)
 
 
 def make_jwt(isb: str, **extra) -> str:
@@ -142,3 +147,85 @@ def test_api_headers_preserve_browser_leading_order(monkeypatch):
     monkeypatch.setattr("asdabot.api.get_api_user_agent", lambda: "Full Browser Identity")
     headers = _headers()
     assert list(headers)[:3] == ["authorization", "Referer", "User-Agent"]
+
+
+@pytest.mark.parametrize("action", ["refreshed", "unchanged"])
+def test_browser_refresh_uses_asda_session_manager_and_reads_rotated_cookies(
+    monkeypatch, action
+):
+    cookie_access = make_jwt(
+        "uido:azure_adb2c-signin-bjgs_prd::upn:1234::uidn:Mark::rcid:cust-99",
+        exp=1_900_000_000,
+    )
+    request_access = make_jwt(
+        "uido:azure_adb2c-signin-bjgs_prd::upn:1234::uidn:Mark::rcid:cust-99",
+        exp=1_900_000_000,
+        jti="request-token",
+    )
+
+    class FakeProcess:
+        def wait(self, timeout):
+            return 0
+
+    class FakeBrowser:
+        def __init__(self):
+            self.expressions = []
+
+        def call(self, method, params=None, session_id=None):
+            if method == "Target.createTarget":
+                return {"targetId": "target-1"}
+            if method == "Target.attachToTarget":
+                return {"sessionId": "session-1"}
+            if method == "Runtime.evaluate":
+                self.expressions.append(params["expression"])
+                if "get-tokens?key=SLAS.AUTH_TOKEN" in params["expression"]:
+                    return {"result": {"value": [f"Bearer {request_access}"]}}
+                return {
+                    "result": {
+                        "value": {
+                            "status": 200,
+                            "text": json.dumps(
+                                {"action": action, "authType": "registered"}
+                            ),
+                        }
+                    }
+                }
+            if method == "Storage.getCookies":
+                return {
+                    "cookies": [
+                        {
+                            "name": "SLAS.AUTH_TOKEN",
+                            "value": cookie_access,
+                            "domain": ".www.asda.com",
+                        },
+                        {
+                            "name": "SLAS.REFRESH_TOKEN",
+                            "value": "rotated-refresh",
+                            "domain": ".asda.com",
+                        },
+                        {
+                            "name": "ADB2C.AUTH_TOKEN",
+                            "value": "rotated-idp",
+                            "domain": ".asda.com",
+                        },
+                    ]
+                }
+            return {}
+
+        def close(self):
+            return None
+
+    fake_browser = FakeBrowser()
+    monkeypatch.setattr(
+        "asdabot.browser._connect_headless", lambda: (FakeProcess(), fake_browser)
+    )
+    monkeypatch.setattr("asdabot.browser.time.sleep", lambda _: None)
+
+    refreshed = refresh_tokens_in_browser("old-refresh")
+
+    assert "/api/ghs/token-manager/refresh-session" in fake_browser.expressions[0]
+    assert "/oauth2/token" not in fake_browser.expressions[0]
+    assert "get-tokens?key=SLAS.AUTH_TOKEN" in fake_browser.expressions[1]
+    assert refreshed["access_token"] == request_access
+    assert refreshed["refresh_token"] == "rotated-refresh"  # noqa: S105 - synthetic
+    assert refreshed["idp_access_token"] == "rotated-idp"  # noqa: S105 - synthetic

@@ -29,13 +29,7 @@ from pathlib import Path
 import httpx
 from websockets.sync.client import connect
 
-from asdabot.auth import (
-    SLAS_CLIENT_ID,
-    TOKEN_REFRESH_URL,
-    AuthError,
-    describe_http_failure,
-    tokens_from_access_jwt,
-)
+from asdabot.auth import AuthError, describe_http_failure, tokens_from_access_jwt
 from asdabot.config import (
     ASDA_BASE,
     CHROME_PROFILE_DIR,
@@ -244,8 +238,8 @@ def _session_cookies() -> dict[str, str]:
     return _session_state()[0]
 
 
-def refresh_tokens_in_browser(refresh_token: str) -> dict:
-    """POST the SLAS refresh from the dedicated Chrome profile (same cookies as login)."""
+def refresh_tokens_in_browser(_refresh_token: str) -> dict:
+    """Refresh through ASDA's session manager and return its rotated cookies."""
     proc, browser = _connect_headless()
     try:
         created = browser.call("Target.createTarget", {"url": ASDA_BASE})
@@ -257,27 +251,12 @@ def refresh_tokens_in_browser(refresh_token: str) -> dict:
         browser.call("Page.enable", session_id=session)
         browser.call("Runtime.enable", session_id=session)
         time.sleep(2)
-        refresh_params = {
-            "url": TOKEN_REFRESH_URL,
-            "refresh_token": refresh_token,
-            "client_id": SLAS_CLIENT_ID,
-        }
         script = (
             "(async () => {"
-            f" const p = {json.dumps(refresh_params)};"
-            " const resp = await fetch(p.url, {"
+            " const resp = await fetch('/api/ghs/token-manager/refresh-session', {"
             "  method: 'POST',"
-            "  headers: {"
-            "    'content-type': 'application/x-www-form-urlencoded',"
-            "    origin: 'https://www.asda.com',"
-            "    referer: 'https://www.asda.com/',"
-            "  },"
+            "  headers: {'content-type': 'application/json'},"
             "  credentials: 'include',"
-            "  body: new URLSearchParams({"
-            "    grant_type: 'refresh_token',"
-            "    refresh_token: p.refresh_token,"
-            "    client_id: p.client_id,"
-            "  }).toString(),"
             " });"
             " return { status: resp.status, text: await resp.text() };"
             "})()"
@@ -293,9 +272,46 @@ def refresh_tokens_in_browser(refresh_token: str) -> dict:
         if status >= 400 or status == 0:
             raise AuthError(describe_http_failure(status or 0, body))
         try:
-            return json.loads(body)
+            result = json.loads(body)
         except json.JSONDecodeError as exc:
             raise AuthError(describe_http_failure(status, body)) from exc
+        if result.get("action") not in {"refreshed", "unchanged"}:
+            raise AuthError("ASDA did not refresh the saved session. Run 'asdabot auth login'.")
+
+        # The SLAS.AUTH_TOKEN cookie and the bearer sent by ASDA's page have
+        # matching claims but different signatures. Read the page bearer from
+        # ASDA's token manager instead of assuming the cookie is interchangeable.
+        token_result = browser.call(
+            "Runtime.evaluate",
+            {
+                "expression": (
+                    "fetch('/api/ghs/token-manager/get-tokens?key=SLAS.AUTH_TOKEN',"
+                    "{credentials:'include'}).then(r=>r.json())"
+                ),
+                "awaitPromise": True,
+                "returnByValue": True,
+            },
+            session_id=session,
+        )
+        server_tokens = (token_result.get("result") or {}).get("value") or []
+        access_token = str(server_tokens[0] if server_tokens else "").removeprefix("Bearer ")
+        if not access_token:
+            raise AuthError("ASDA did not expose a fresh authenticated session.")
+
+        raw = browser.call("Storage.getCookies").get("cookies", [])
+        cookies = {
+            cookie["name"]: cookie["value"]
+            for cookie in raw
+            if cookie.get("domain", "").endswith("asda.com")
+            and cookie["name"] in SESSION_COOKIE_NAMES
+        }
+        if not _is_logged_in(cookies):
+            raise AuthError("ASDA refreshed to a guest session. Run 'asdabot auth login'.")
+        return {
+            "access_token": access_token,
+            "refresh_token": cookies["SLAS.REFRESH_TOKEN"],
+            "idp_access_token": cookies.get("ADB2C.AUTH_TOKEN", ""),
+        }
     finally:
         with contextlib.suppress(Exception):
             browser.call("Browser.close")
