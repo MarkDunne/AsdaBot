@@ -10,8 +10,14 @@ import json
 
 import pytest
 
-from asdabot.auth import AuthError, describe_http_failure, tokens_from_access_jwt
-from asdabot.browser import _extract_profile, _is_logged_in
+from asdabot.api import _headers
+from asdabot.auth import (
+    AuthError,
+    describe_http_failure,
+    get_api_user_agent,
+    tokens_from_access_jwt,
+)
+from asdabot.browser import _extract_profile, _is_logged_in, _normalise_user_agent
 
 
 def make_jwt(isb: str, **extra) -> str:
@@ -83,7 +89,9 @@ def test_tokens_from_registered_jwt_without_httpx():
         sub="cc-slas::ecom::usid:shopper-1",
         exp=1_900_000_000,
     )
-    stored = tokens_from_access_jwt(token, "refresh-xyz", adb2c_token="adb2c-1")
+    stored = tokens_from_access_jwt(
+        token, "refresh-xyz", adb2c_token="adb2c-1"  # noqa: S106 - synthetic test token
+    )
     assert stored["slas_auth"] == f"Bearer {token}"
     assert stored["slas_refresh"] == "refresh-xyz"
     assert stored["customer_id"] == "cust-99"
@@ -104,3 +112,33 @@ def test_describe_http_failure_flags_cloudflare_html():
     assert "Cloudflare" in msg
     assert "auth login" in msg
     assert "<html>" not in msg
+
+
+def test_headless_user_agent_is_stored_as_headed_chrome():
+    user_agent = (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) HeadlessChrome/151.0.0.0 Safari/537.36"
+    )
+    assert "HeadlessChrome" not in _normalise_user_agent(user_agent)
+    assert "Chrome/151.0.0.0" in _normalise_user_agent(user_agent)
+
+
+def test_api_user_agent_comes_from_saved_login(monkeypatch):
+    monkeypatch.setattr(
+        "asdabot.auth.load_account",
+        lambda: {"user_agent": "Mozilla/5.0 Full Browser Identity"},
+    )
+    assert get_api_user_agent() == "Mozilla/5.0 Full Browser Identity"
+
+
+def test_missing_api_user_agent_requires_fresh_login(monkeypatch):
+    monkeypatch.setattr("asdabot.auth.load_account", lambda: {"tokens": {}})
+    with pytest.raises(AuthError, match="browser identity"):
+        get_api_user_agent()
+
+
+def test_api_headers_preserve_browser_leading_order(monkeypatch):
+    monkeypatch.setattr("asdabot.api.get_slas_bearer_token", lambda: "access-token")
+    monkeypatch.setattr("asdabot.api.get_api_user_agent", lambda: "Full Browser Identity")
+    headers = _headers()
+    assert list(headers)[:3] == ["authorization", "Referer", "User-Agent"]

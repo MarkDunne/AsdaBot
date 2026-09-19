@@ -148,3 +148,13 @@ def get_slas_bearer_token() -> str:
 
 def get_customer_id() -> str:
     return ensure_valid_tokens().get("tokens", {}).get("customer_id", "")
+
+
+def get_api_user_agent() -> str:
+    """Return the browser identity captured at login for ASDA's protected API."""
+    user_agent = str(require_account().get("user_agent") or "")
+    if not user_agent:
+        raise AuthError(
+            "Login session is missing its browser identity. Run 'asdabot auth login' again."
+        )
+    return user_agent

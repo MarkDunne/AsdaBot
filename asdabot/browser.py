@@ -19,9 +19,11 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 import httpx
@@ -170,10 +172,58 @@ def _connect_headless() -> tuple[subprocess.Popen, CDP]:
     return proc, CDP(f"ws://127.0.0.1:{port}{ws_path}")
 
 
-def _session_cookies() -> dict[str, str]:
-    """Read the ASDA session cookies off the login profile via an invisible browser."""
-    proc, browser = _connect_headless()
+def _normalise_user_agent(user_agent: str) -> str:
+    """Return the headed-browser UA when Chrome reports its headless variant."""
+    return user_agent.replace("HeadlessChrome/", "Chrome/")
+
+
+def _session_state() -> tuple[dict[str, str], str, str]:
+    """Capture cookies and the bearer token ASDA sends from the login profile."""
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    proc = _popen(f"--remote-debugging-port={port}", ASDA_BASE)
+    for _ in range(100):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list") as response:
+                targets = json.load(response)
+            page = next(
+                target
+                for target in targets
+                if target.get("type") == "page"
+                and target.get("url", "").startswith(ASDA_BASE)
+            )
+            break
+        except (OSError, StopIteration):
+            time.sleep(0.2)
+    else:
+        proc.terminate()
+        raise RuntimeError("Browser did not expose an ASDA page target.")
+
+    browser = CDP(page["webSocketDebuggerUrl"])
     try:
+        browser.call("Network.enable")
+        browser.call("Page.enable")
+        browser.call("Page.reload", {"ignoreCache": True})
+
+        access_token = ""
+        user_agent = ""
+        deadline = time.time() + 30
+        while time.time() < deadline and not access_token:
+            message = json.loads(browser.ws.recv(timeout=max(0.1, deadline - time.time())))
+            if message.get("method") != "Network.requestWillBeSent":
+                continue
+            request = message.get("params", {}).get("request", {})
+            if "/mobify/proxy/ghs-api/" not in request.get("url", ""):
+                continue
+            headers = {key.lower(): value for key, value in request.get("headers", {}).items()}
+            authorization = str(headers.get("authorization") or "")
+            if authorization.startswith("Bearer "):
+                access_token = authorization.removeprefix("Bearer ")
+                user_agent = _normalise_user_agent(str(headers.get("user-agent") or ""))
+
+        if not access_token:
+            raise AuthError("ASDA did not expose a fresh authenticated session.")
         raw = browser.call("Storage.getCookies").get("cookies", [])
         browser.call("Browser.close")
     finally:
@@ -181,11 +231,17 @@ def _session_cookies() -> dict[str, str]:
         with contextlib.suppress(Exception):
             proc.wait(timeout=10)
 
-    return {
+    cookies = {
         c["name"]: c["value"]
         for c in raw
         if c.get("domain", "").endswith("asda.com") and c["name"] in SESSION_COOKIE_NAMES
     }
+    return cookies, access_token, user_agent
+
+
+def _session_cookies() -> dict[str, str]:
+    """Read ASDA session cookies (kept for callers of the existing helper)."""
+    return _session_state()[0]
 
 
 def refresh_tokens_in_browser(refresh_token: str) -> dict:
@@ -201,9 +257,14 @@ def refresh_tokens_in_browser(refresh_token: str) -> dict:
         browser.call("Page.enable", session_id=session)
         browser.call("Runtime.enable", session_id=session)
         time.sleep(2)
+        refresh_params = {
+            "url": TOKEN_REFRESH_URL,
+            "refresh_token": refresh_token,
+            "client_id": SLAS_CLIENT_ID,
+        }
         script = (
             "(async () => {"
-            f" const p = {json.dumps({'url': TOKEN_REFRESH_URL, 'refresh_token': refresh_token, 'client_id': SLAS_CLIENT_ID})};"
+            f" const p = {json.dumps(refresh_params)};"
             " const resp = await fetch(p.url, {"
             "  method: 'POST',"
             "  headers: {"
@@ -308,7 +369,8 @@ def browser_login() -> dict:
     _shutdown(proc)
 
     print("Capturing your session...")
-    cookies = _session_cookies()
+    cookies, access_token, user_agent = _session_state()
+    cookies["SLAS.AUTH_TOKEN"] = access_token
     if not _is_logged_in(cookies):
         raise RuntimeError(
             "No login found. Log in with 'Keep me signed in' ticked, then try again."
@@ -316,10 +378,11 @@ def browser_login() -> dict:
 
     account = load_account() or {}
     account["tokens"] = tokens_from_access_jwt(
-        cookies["SLAS.AUTH_TOKEN"],
+        access_token,
         cookies["SLAS.REFRESH_TOKEN"],
         adb2c_token=cookies.get("ADB2C.AUTH_TOKEN", ""),
     )
+    account["user_agent"] = user_agent
     save_account(account)
 
     adb2c = account["tokens"].get("adb2c_auth")

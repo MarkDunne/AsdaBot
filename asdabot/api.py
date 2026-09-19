@@ -5,7 +5,7 @@ import uuid
 
 import httpx
 
-from asdabot.auth import get_customer_id, get_slas_bearer_token
+from asdabot.auth import get_api_user_agent, get_customer_id, get_slas_bearer_token
 from asdabot.config import SFCC_ORG, SFCC_PROXY_BASE, SITE_ID
 
 TIMEOUT = 30.0
@@ -21,12 +21,15 @@ def _extract_sfcc_error(detail: dict | str) -> str:
 
 
 def _headers() -> dict:
+    # Preserve the browser's header casing and leading order. ASDA's Cloudflare
+    # policy rejects the same valid bearer token when these are sent in the
+    # generic httpx order/casing.
     return {
         "authorization": f"Bearer {get_slas_bearer_token()}",
+        "Referer": "https://www.asda.com/",
+        "User-Agent": get_api_user_agent(),
         "content-type": "application/json",
         "correlation-id": str(uuid.uuid4()),
-        "user-agent": "Mozilla/5.0",
-        "referer": "https://www.asda.com/",
         "origin": "https://www.asda.com",
     }
 
